@@ -18,31 +18,38 @@ import time
 from urllib.parse import urlparse
 
 
-def _worker(url, stop_at, latencies, errors, lock):
+def _worker(url, stop_at, latencies, errors, lock, first_error):
     """Loop until the deadline, recording each request's latency in seconds.
 
     One persistent TCP connection per worker, so we measure the server rather than
     TCP handshakes.
+
+    Errors are counted AND their message is kept. A load generator that reports
+    "17 errors" without saying what they were is a load generator you cannot debug.
     """
     parts = urlparse(url)
     host, port = parts.hostname, parts.port or 80
     path = parts.path + (("?" + parts.query) if parts.query else "")
     conn = http.client.HTTPConnection(host, port, timeout=30)
-    local, local_errors = [], 0
+    local, local_errors, local_first_error = [], 0, None
 
     while time.perf_counter() < stop_at:
         start = time.perf_counter()
         try:
             conn.request("GET", path)
             resp = conn.getresponse()
-            resp.read()  # the body must be drained before the connection can be reused
+            body = resp.read()  # the body must be drained before the connection can be reused
             elapsed = time.perf_counter() - start
             if resp.status != 200:
                 local_errors += 1
+                if local_first_error is None:
+                    local_first_error = f"HTTP {resp.status}: {body[:120].decode('utf-8', 'replace')}"
             else:
                 local.append(elapsed)
-        except Exception:
+        except Exception as e:
             local_errors += 1
+            if local_first_error is None:
+                local_first_error = f"{type(e).__name__}: {e}"
             conn.close()
             conn = http.client.HTTPConnection(host, port, timeout=30)
 
@@ -50,6 +57,8 @@ def _worker(url, stop_at, latencies, errors, lock):
     with lock:
         latencies.extend(local)
         errors[0] += local_errors
+        if first_error[0] is None:
+            first_error[0] = local_first_error
 
 
 def percentile(sorted_values, p):
@@ -73,12 +82,14 @@ def run_test(url, concurrency, duration, warmup=3.0):
 
 
 def _run_phase(url, concurrency, duration):
-    latencies, errors, lock = [], [0], threading.Lock()
+    latencies, errors, lock, first_error = [], [0], threading.Lock(), [None]
     started = time.perf_counter()
     stop_at = started + duration
 
     threads = [
-        threading.Thread(target=_worker, args=(url, stop_at, latencies, errors, lock), daemon=True)
+        threading.Thread(target=_worker,
+                         args=(url, stop_at, latencies, errors, lock, first_error),
+                         daemon=True)
         for _ in range(concurrency)
     ]
     for t in threads:
@@ -96,6 +107,7 @@ def _run_phase(url, concurrency, duration):
         "concurrency": concurrency,
         "samples": n,
         "errors": errors[0],
+        "first_error": first_error[0],
         "throughput": throughput,
         "mean_ms": mean * 1000,
         "p50_ms": percentile(latencies, 50) * 1000,
@@ -105,6 +117,25 @@ def _run_phase(url, concurrency, duration):
         # Little's Law: L = throughput x latency. Should come out close to `concurrency`.
         "little_L": throughput * mean,
     }
+
+
+def explain_total_failure(result, url):
+    """Turn 'everything failed' into something actionable instead of a wall of zeros."""
+    parts = urlparse(url)
+    port = parts.port or 80
+    lines = [
+        "",
+        f"FAILED: 0 successful requests, {result['errors']} errors.",
+        f"  first error: {result['first_error']}",
+        "",
+        "Check, in this order:",
+        f"  1. Is the server running, and on port {port}? It prints its port on startup.",
+        f"     PowerShell:  netstat -ano | Select-String \":{port}\"",
+        "  2. Does the server's --port match the port in this --url?",
+        "  3. Try one request by hand:",
+        f"     PowerShell:  curl.exe http://{parts.hostname}:{port}/fast",
+    ]
+    return "\n".join(lines)
 
 
 def main():
@@ -117,8 +148,7 @@ def main():
 
     r = run_test(args.url, args.concurrency, args.duration, args.warmup)
     if r["samples"] == 0:
-        print("No successful requests. Errors:", r["errors"])
-        print("=> Is the server running? Check --url.")
+        print(explain_total_failure(r, args.url))
         return
 
     print(f"URL         : {args.url}")

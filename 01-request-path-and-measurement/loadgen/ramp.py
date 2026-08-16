@@ -14,7 +14,7 @@ How to read the table:
 
 import argparse
 
-from load import run_test
+from load import explain_total_failure, run_test
 
 
 def main():
@@ -38,6 +38,13 @@ def main():
     for i, c in enumerate(levels):
         # Warm up only before the first level; after that the JVM is already hot.
         r = run_test(args.url, c, args.duration, warmup=args.warmup if i == 0 else 0.0)
+
+        # Fail fast: a level with zero successes means the setup is broken, not slow.
+        # Printing seven more rows of zeros would only hide the real error.
+        if r["samples"] == 0:
+            print(explain_total_failure(r, args.url))
+            return
+
         rows.append(r)
         print(f"{c:>5} | {r['throughput']:>7.1f} r/s | {r['p50_ms']:>6.1f}ms | "
               f"{r['p95_ms']:>6.1f}ms | {r['p99_ms']:>7.1f}ms | {r['little_L']:>6.1f} | {r['errors']:>4}")
